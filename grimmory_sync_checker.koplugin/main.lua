@@ -28,7 +28,8 @@ local LuaSettings = require("luasettings")
 local DataStorage = require("datastorage")
 local logger = require("logger")
 local _ = require("gettext")
-local T = require("ffi/util").template
+local ffiutil = require("ffi/util")
+local T = ffiutil.template
 
 local Opds = require("opds")
 local Library = require("library")
@@ -41,6 +42,9 @@ local METADATA_CACHE_FILE = DataStorage:getSettingsDir() .. "/grimmory_sync_chec
 local DEFAULT_INTERVAL_MIN = 60      -- how often to poll the server
 local MIN_INTERVAL_MIN = 15          -- floor, so this can't be misconfigured into a hammer
 local DEFAULT_ROOT_PATH = "/api/v1/opds" -- Grimmory's OPDS root, per its own docs
+
+local POLL_INTERVAL_S = 2            -- how often the parent polls the async check subprocess
+local MAX_CHECK_S = 300              -- give up on (and kill) a stuck check subprocess after this long
 
 local function trimPath(s)
     s = (s or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/+$", "")
@@ -151,24 +155,42 @@ function GrimmorySyncChecker:saveMetadataCache(cache)
     store:flush()
 end
 
---- Best-effort cover/thumbnail prefetch for a bounded number of missing
---- books, so the Home-screen shelf can render actual cover art
---- synchronously (no network call inside the widget builder). Anything
---- that fails just falls back to a text-only tile -- never blocks or
---- errors the whole check.
-function GrimmorySyncChecker:performBackgroundCheck(on_done)
-    if not self:isConfigured() then
-        if on_done then on_done(false, _("Not configured yet")) end
-        return
-    end
-    if self._check_in_progress then
-        if on_done then on_done(false, _("A check is already running")) end
-        return
-    end
-    self._check_in_progress = true
+--- A no-timeout "Checking Grimmory…" InfoMessage shown for user-initiated
+--- checks. It's tap-to-dismiss (KOReader default); dismissing sets a flag so
+--- finishCheck knows not to pop a result over whatever the user moved on to
+--- -- the check still finishes and refreshes the shelf in the background.
+function GrimmorySyncChecker:showProgressDialog()
+    self._progress_dismissed = false
+    self._progress_dialog = InfoMessage:new{
+        text = _("Checking Grimmory…"),
+        dismiss_callback = function()
+            self._progress_dismissed = true
+            -- Drop the ref so a later closeProgressDialog() is a no-op rather
+            -- than closing an already-closed widget.
+            self._progress_dialog = nil
+        end,
+    }
+    UIManager:show(self._progress_dialog)
+end
 
-    logger.info("[GrimmorySyncChecker] Starting background check against", self.server_url)
+function GrimmorySyncChecker:closeProgressDialog()
+    if self._progress_dialog then
+        UIManager:close(self._progress_dialog)
+        self._progress_dialog = nil
+    end
+end
 
+--- The pure work of a check: fetch the catalog, scan the local library,
+--- optionally fold in embedded-metadata fingerprints, and diff. Returns
+--- (ok, err, missing).
+---
+--- The ONLY side effect is persisting the embedded-metadata cache, so its
+--- per-run extraction budget carries across checks. It deliberately does
+--- NOT touch _check_in_progress, the missing-books cache, settings, or the
+--- shelf -- callers own those (see finishCheck). This is what lets the same
+--- function run inside a forked subprocess, whose in-memory mutations are
+--- discarded when it exits; only its on-disk writes survive.
+function GrimmorySyncChecker:computeMissing()
     local ok_fetch, catalog, err = pcall(function()
         return Opds.fetchCatalog{
             server_url = self.server_url,
@@ -177,27 +199,19 @@ function GrimmorySyncChecker:performBackgroundCheck(on_done)
             root_path = self.opds_root_path,
         }
     end)
-
     if not ok_fetch then
-        self._check_in_progress = false
         logger.warn("[GrimmorySyncChecker] Check crashed while fetching catalog:", tostring(catalog))
-        if on_done then on_done(false, _("Internal error while fetching the catalog. Check crash.log for [GrimmorySyncChecker].")) end
-        return
+        return false, _("Internal error while fetching the catalog. Check crash.log for [GrimmorySyncChecker].")
     end
-
     if not catalog then
-        self._check_in_progress = false
         logger.warn("[GrimmorySyncChecker] Check failed:", err)
-        if on_done then on_done(false, err) end
-        return
+        return false, err
     end
 
     local ok_scan, fingerprints, _filenames_set, filenames_list = pcall(Library.scanFolder, self.library_path)
     if not ok_scan then
-        self._check_in_progress = false
         logger.warn("[GrimmorySyncChecker] Check crashed while scanning local library:", tostring(fingerprints))
-        if on_done then on_done(false, _("Internal error while scanning your library folder. Check crash.log for [GrimmorySyncChecker].")) end
-        return
+        return false, _("Internal error while scanning your library folder. Check crash.log for [GrimmorySyncChecker].")
     end
 
     if self.use_embedded_metadata then
@@ -229,25 +243,169 @@ function GrimmorySyncChecker:performBackgroundCheck(on_done)
     local ok_run, missing = pcall(function()
         return Library.diff(catalog, fingerprints, filenames_list, self.manifest_ids)
     end)
-
     if not ok_run then
-        self._check_in_progress = false
         logger.warn("[GrimmorySyncChecker] Check failed while matching/prefetching:", tostring(missing))
-        if on_done then on_done(false, _("Internal error while comparing your library. Check crash.log for [GrimmorySyncChecker].")) end
-        return
+        return false, _("Internal error while comparing your library. Check crash.log for [GrimmorySyncChecker].")
     end
 
-    pcall(function() self:saveMissingCache(missing) end)
-    self.last_check_time = os.time()
-    self:saveSettings()
-
-    self._check_in_progress = false
     logger.info(string.format(
         "[GrimmorySyncChecker] Check complete: %d in catalog, %d missing locally",
         #catalog, #missing))
+    return true, nil, missing
+end
 
-    pcall(function() ShelfWidget.requestRepaint() end)
-    if on_done then on_done(true, nil, missing) end
+--- Shared completion handling for a check, whether it ran in a subprocess
+--- or via the synchronous fallback. Persists results, refreshes the shelf,
+--- clears the in-progress flag, and reports (ok, err, missing, net_new).
+--- net_new = how many of the currently-missing books were NOT in the shelf
+--- before this run (their ids weren't in previous_ids); total is #missing.
+function GrimmorySyncChecker:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+    local net_new = 0
+    if ok and missing then
+        pcall(function() self:saveMissingCache(missing) end)
+        self.last_check_time = os.time()
+        self:saveSettings()
+        pcall(function() ShelfWidget.requestRepaint() end)
+
+        previous_ids = previous_ids or {}
+        for _i, b in ipairs(missing) do
+            if not previous_ids[b.id] then
+                net_new = net_new + 1
+            end
+        end
+    end
+
+    self._check_in_progress = false
+
+    if show_progress then
+        -- Capture the dismissed flag BEFORE closing: closeProgressDialog()
+        -- closes the widget, whose onCloseWidget fires the same
+        -- dismiss_callback -- so reading the flag after closing would always
+        -- look "dismissed". A true value here therefore means the *user*
+        -- tapped the dialog away earlier, in which case we complete silently
+        -- (the shelf was still refreshed above; we don't interrupt them).
+        local user_dismissed = self._progress_dismissed
+        self:closeProgressDialog()
+        if not user_dismissed then
+            if ok then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Found %1 new book(s) (%2 total)."), net_new, missing and #missing or 0),
+                    timeout = 3,
+                })
+            else
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Check failed:\n%1"), err or _("unknown error")),
+                    timeout = 4,
+                })
+            end
+        end
+        self._progress_dismissed = nil
+    end
+
+    if on_done then on_done(ok, err, missing, net_new) end
+end
+
+--- Poll a running check subprocess. When it finishes, read its OK/ERR
+--- status from the pipe, reload the fresh list the child wrote to disk, and
+--- hand off to finishCheck. A stuck child is killed after MAX_CHECK_S so the
+--- scheduler's _check_in_progress guard can never deadlock.
+function GrimmorySyncChecker:pollCheckSubprocess(pid, fd, started_at, previous_ids, show_progress, on_done)
+    if ffiutil.isSubProcessDone(pid) then
+        local status = ""
+        if fd then
+            local ok_read, data = pcall(ffiutil.readAllFromFD, fd)
+            if ok_read and type(data) == "string" then status = data end
+        end
+
+        local ok = status:match("^OK") ~= nil
+        local err
+        local missing
+        if ok then
+            -- The child wrote the fresh list to CACHE_FILE; drop the memoized
+            -- copy and reload it from disk.
+            self.missing_books_cache = nil
+            missing = self:getCachedMissingBooks()
+        else
+            err = status:match("^ERR:(.*)$")
+            if not err or err == "" then err = _("The check did not complete.") end
+        end
+
+        self:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+        return
+    end
+
+    if os.time() - started_at >= MAX_CHECK_S then
+        logger.warn("[GrimmorySyncChecker] Check subprocess timed out; terminating")
+        pcall(ffiutil.terminateSubProcess, pid)
+        pcall(ffiutil.isSubProcessDone, pid, true) -- reap so it isn't left a zombie
+        if fd then pcall(ffiutil.readAllFromFD, fd) end -- drain + close the pipe
+        self:finishCheck(false, _("The check timed out."), nil, previous_ids, show_progress, on_done)
+        return
+    end
+
+    UIManager:scheduleIn(POLL_INTERVAL_S, function()
+        self:pollCheckSubprocess(pid, fd, started_at, previous_ids, show_progress, on_done)
+    end)
+end
+
+function GrimmorySyncChecker:performBackgroundCheck(on_done, opts)
+    opts = opts or {}
+    local show_progress = opts.show_progress or false
+
+    if not self:isConfigured() then
+        if show_progress then
+            UIManager:show(InfoMessage:new{ text = _("Not configured yet"), timeout = 2 })
+        end
+        if on_done then on_done(false, _("Not configured yet")) end
+        return
+    end
+    if self._check_in_progress then
+        if show_progress then
+            UIManager:show(InfoMessage:new{ text = _("A check is already running"), timeout = 2 })
+        end
+        if on_done then on_done(false, _("A check is already running")) end
+        return
+    end
+
+    -- Snapshot the currently-cached missing ids BEFORE the check overwrites
+    -- the cache, so finishCheck can report how many are net-new this run.
+    local previous_ids = {}
+    for _i, b in ipairs(self:getCachedMissingBooks()) do
+        previous_ids[b.id] = true
+    end
+
+    self._check_in_progress = true
+    logger.info("[GrimmorySyncChecker] Starting check against", self.server_url)
+
+    if show_progress then
+        self:showProgressDialog()
+    end
+
+    -- Run the heavy work in a forked subprocess so the UI stays responsive.
+    -- The child writes the fresh missing list to CACHE_FILE and reports
+    -- OK / ERR:<msg> back over the pipe.
+    local ok_fork, pid, parent_read_fd = pcall(function()
+        return ffiutil.runInSubProcess(function(_pid, child_write_fd)
+            local ok, err, missing = self:computeMissing()
+            if ok then
+                self:saveMissingCache(missing)
+                ffiutil.writeToFD(child_write_fd, "OK", true)
+            else
+                ffiutil.writeToFD(child_write_fd, "ERR:" .. (err or "unknown error"), true)
+            end
+        end, true)
+    end)
+
+    if not ok_fork or not pid then
+        -- Platform can't fork (returns false) or fork errored: fall back to
+        -- the synchronous path. This blocks the UI but stays functional.
+        logger.info("[GrimmorySyncChecker] Subprocess unavailable; running check synchronously")
+        local ok, err, missing = self:computeMissing()
+        self:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+        return
+    end
+
+    self:pollCheckSubprocess(pid, parent_read_fd, os.time(), previous_ids, show_progress, on_done)
 end
 
 -- ---------------------------------------------------------------------
@@ -335,20 +493,7 @@ function GrimmorySyncChecker:addToMainMenu(menu_items)
             {
                 text = _("Check now"),
                 callback = function()
-                    UIManager:show(InfoMessage:new{ text = _("Checking Grimmory…"), timeout = 1 })
-                    self:performBackgroundCheck(function(ok, err, missing)
-                        if ok then
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Found %1 new book(s)."), #missing),
-                                timeout = 2,
-                            })
-                        else
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Check failed:\n%1"), err or _("unknown error")),
-                                timeout = 4,
-                            })
-                        end
-                    end)
+                    self:performBackgroundCheck(nil, { show_progress = true })
                 end,
             },
             {
@@ -746,20 +891,7 @@ function GrimmorySyncChecker:onGrimmorySyncCheckerOpen()
 end
 
 function GrimmorySyncChecker:onGrimmorySyncCheckerCheck()
-    UIManager:show(InfoMessage:new{ text = _("Checking Grimmory…"), timeout = 1 })
-    self:performBackgroundCheck(function(ok, err, missing)
-        if ok then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Found %1 new book(s)."), #missing),
-                timeout = 2,
-            })
-        else
-            UIManager:show(InfoMessage:new{
-                text = T(_("Check failed:\n%1"), err or _("unknown error")),
-                timeout = 4,
-            })
-        end
-    end)
+    self:performBackgroundCheck(nil, { show_progress = true })
 end
 
 function GrimmorySyncChecker:init()
