@@ -130,48 +130,70 @@ local function mainTitle(title)
 end
 
 --- Given the full catalog and the local scan results + download manifest,
---- return only the books that are missing on the device.
--- @param local_filenames_list  the ordered array from scanFolder, used
---        for a slower substring-containment fallback when the fast
---        fingerprint lookups don't find an exact match. This catches
---        things like local files saved as "Title (Author).epub",
---        "01 - Title.epub", or with a truncated/expanded subtitle.
-function Library.diff(catalog_books, local_fingerprints, local_filenames_list, manifest_ids)
+--- return the books that are missing on the device.
+--- @param local_filenames_list  the ordered array from scanFolder, used
+---        for a slower substring-containment fallback when the fast
+---        fingerprint lookups don't find an exact match. This catches
+---        things like local files saved as "Title (Author).epub",
+---        "01 - Title.epub", or with a truncated/expanded subtitle.
+--- @param metadata_index_complete  tells us we can trust "file not found"
+---        to really mean the file is gone: either the embedded-metadata
+---        setting is off (the filename scan is our only signal, no
+---        catch-up state), or the metadata index finished its walk this
+---        run. Without that guarantee, a manifest-tagged file that was
+---        RENAMED (not deleted) may not be fingerprinted yet; we keep
+---        trusting the manifest for this cycle to avoid a false-prune
+---        that would redownload the same book on the next check.
+---
+--- Returns (missing, prunable_ids) where prunable_ids is a list of
+--- manifest ids whose file is gone. The caller (running in the parent
+--- process) is responsible for applying the prune to persisted
+--- manifest_ids -- Library.diff is pure so it can also run inside the
+--- forked check subprocess whose in-memory mutations are discarded.
+function Library.diff(catalog_books, local_fingerprints, local_filenames_list, manifest_ids, metadata_index_complete)
     local missing = {}
+    local prunable_ids = {}
     for _, book in ipairs(catalog_books) do
-        local already_downloaded = manifest_ids[book.id] ~= nil
-        local present_locally = false
+        local in_manifest = manifest_ids[book.id] ~= nil
 
-        if not already_downloaded then
-            local norm_title = Library.normalize(book.title)
-            local norm_main_title = Library.normalize(mainTitle(book.title))
-            local fp = Library.fingerprint(book.author, book.title)
+        local norm_title = Library.normalize(book.title)
+        local norm_main_title = Library.normalize(mainTitle(book.title))
+        local fp = Library.fingerprint(book.author, book.title)
 
-            present_locally = local_fingerprints[fp]
-                or local_fingerprints["|" .. norm_title]
-                or local_fingerprints["|" .. norm_main_title]
+        local present_locally = local_fingerprints[fp]
+            or local_fingerprints["|" .. norm_title]
+            or local_fingerprints["|" .. norm_main_title]
 
-            if not present_locally and norm_main_title ~= "" and local_filenames_list then
-                -- Slower fallback: does the normalized title appear inside
-                -- any local filename, or vice versa? Guard against very
-                -- short titles matching almost anything.
-                if #norm_main_title >= 4 then
-                    for _, local_name in ipairs(local_filenames_list) do
-                        if local_name:find(norm_main_title, 1, true)
-                            or (#local_name >= 4 and norm_main_title:find(local_name, 1, true)) then
-                            present_locally = true
-                            break
-                        end
+        if not present_locally and norm_main_title ~= "" and local_filenames_list then
+            -- Slower fallback: does the normalized title appear inside
+            -- any local filename, or vice versa? Guard against very
+            -- short titles matching almost anything.
+            if #norm_main_title >= 4 then
+                for _, local_name in ipairs(local_filenames_list) do
+                    if local_name:find(norm_main_title, 1, true)
+                        or (#local_name >= 4 and norm_main_title:find(local_name, 1, true)) then
+                        present_locally = true
+                        break
                     end
                 end
             end
         end
 
-        if not already_downloaded and not present_locally then
+        if present_locally then
+            -- Nothing to do: covered by the manifest, the filesystem, or both.
+        elseif in_manifest then
+            -- Manifest thinks we downloaded this, but we can't find it locally.
+            -- Only treat that as "user deleted it" when our filesystem view
+            -- is complete; otherwise hold off pruning until a later cycle.
+            if metadata_index_complete then
+                prunable_ids[#prunable_ids + 1] = book.id
+                missing[#missing + 1] = book
+            end
+        else
             missing[#missing + 1] = book
         end
     end
-    return missing
+    return missing, prunable_ids
 end
 
 --- Best-effort: pull real title/author out of a local document's own

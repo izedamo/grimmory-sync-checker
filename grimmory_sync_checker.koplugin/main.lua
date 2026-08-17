@@ -107,9 +107,10 @@ end
 -- Cache of the last computed "missing books" list (read by the widget)
 -- ---------------------------------------------------------------------
 
-function GrimmorySyncChecker:saveMissingCache(books)
+function GrimmorySyncChecker:saveMissingCache(books, prunable_ids)
     local cache = LuaSettings:open(CACHE_FILE)
     cache:saveSetting("books", books)
+    cache:saveSetting("prunable_ids", prunable_ids or {})
     cache:saveSetting("checked_at", os.time())
     cache:flush()
     self.missing_books_cache = books
@@ -123,6 +124,21 @@ function GrimmorySyncChecker:getCachedMissingBooks()
     local books = cache:readSetting("books") or {}
     self.missing_books_cache = books
     return books
+end
+
+--- Read (and CLEAR) the manifest ids that the last check found to have no
+--- corresponding local file. Cleared on read so a prune is applied exactly
+--- once even if finishCheck runs more than once for the same result. Used
+--- to carry the prune list across the check-subprocess boundary: the child
+--- writes it into CACHE_FILE, the parent picks it up here.
+function GrimmorySyncChecker:takePendingPrunes()
+    local cache = LuaSettings:open(CACHE_FILE)
+    local ids = cache:readSetting("prunable_ids") or {}
+    if #ids > 0 then
+        cache:saveSetting("prunable_ids", {})
+        cache:flush()
+    end
+    return ids
 end
 
 -- ---------------------------------------------------------------------
@@ -214,12 +230,13 @@ function GrimmorySyncChecker:computeMissing()
         return false, _("Internal error while scanning your library folder. Check crash.log for [GrimmorySyncChecker].")
     end
 
+    -- Filename-only mode has no catch-up state, so our filesystem view is
+    -- always "complete" for prune decisions. Embedded-metadata mode may
+    -- still be indexing new files; we only trust "not present" once that
+    -- walk has finished.
+    local metadata_index_complete = true
     if self.use_embedded_metadata then
-        -- Best-effort, budgeted so a big library doesn't stall this
-        -- check: it catches up across several runs rather than doing
-        -- everything on the first one. Opening documents to read their
-        -- real embedded title/author is a much more reliable signal
-        -- than filenames, at the cost of being slower per-file.
+        metadata_index_complete = false
         local ok_meta, meta_fingerprints = pcall(function()
             local cache = self:loadMetadataCache()
             local meta_fp, updated_cache, remaining = Library.buildMetadataIndex(self.library_path, cache, 40)
@@ -228,6 +245,8 @@ function GrimmorySyncChecker:computeMissing()
                 logger.info(string.format(
                     "[GrimmorySyncChecker] Embedded-metadata index: %d file(s) still to process, will continue next check",
                     remaining))
+            else
+                metadata_index_complete = true
             end
             return meta_fp
         end)
@@ -237,11 +256,14 @@ function GrimmorySyncChecker:computeMissing()
             end
         else
             logger.warn("[GrimmorySyncChecker] Embedded-metadata matching failed, falling back to filename matching only")
+            -- The index couldn't run at all -- filename scan is our only
+            -- signal, same as filename-only mode, so treat it as complete.
+            metadata_index_complete = true
         end
     end
 
-    local ok_run, missing = pcall(function()
-        return Library.diff(catalog, fingerprints, filenames_list, self.manifest_ids)
+    local ok_run, missing, prunable_ids = pcall(function()
+        return Library.diff(catalog, fingerprints, filenames_list, self.manifest_ids, metadata_index_complete)
     end)
     if not ok_run then
         logger.warn("[GrimmorySyncChecker] Check failed while matching/prefetching:", tostring(missing))
@@ -249,9 +271,9 @@ function GrimmorySyncChecker:computeMissing()
     end
 
     logger.info(string.format(
-        "[GrimmorySyncChecker] Check complete: %d in catalog, %d missing locally",
-        #catalog, #missing))
-    return true, nil, missing
+        "[GrimmorySyncChecker] Check complete: %d in catalog, %d missing locally, %d manifest prune(s) pending",
+        #catalog, #missing, prunable_ids and #prunable_ids or 0))
+    return true, nil, missing, prunable_ids or {}
 end
 
 --- Shared completion handling for a check, whether it ran in a subprocess
@@ -259,10 +281,29 @@ end
 --- clears the in-progress flag, and reports (ok, err, missing, net_new).
 --- net_new = how many of the currently-missing books were NOT in the shelf
 --- before this run (their ids weren't in previous_ids); total is #missing.
-function GrimmorySyncChecker:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+function GrimmorySyncChecker:finishCheck(ok, err, missing, prunable_ids, previous_ids, show_progress, on_done)
     local net_new = 0
     if ok and missing then
-        pcall(function() self:saveMissingCache(missing) end)
+        pcall(function() self:saveMissingCache(missing, prunable_ids) end)
+
+        -- Apply any manifest prunes surfaced by the check. In the subprocess
+        -- path the child persisted them via saveMissingCache and we recover
+        -- them here through takePendingPrunes; in the synchronous fallback
+        -- they came in as a direct argument. Either way manifest_ids is
+        -- mutated exactly once, in the parent, so subprocess isolation holds.
+        local prunes = prunable_ids
+        if not prunes or #prunes == 0 then
+            prunes = self:takePendingPrunes()
+        end
+        if prunes and #prunes > 0 then
+            for _, id in ipairs(prunes) do
+                self.manifest_ids[id] = nil
+            end
+            logger.info(string.format(
+                "[GrimmorySyncChecker] Pruned %d id(s) from download manifest (files no longer present)",
+                #prunes))
+        end
+
         self.last_check_time = os.time()
         self:saveSettings()
         pcall(function() ShelfWidget.requestRepaint() end)
@@ -330,7 +371,9 @@ function GrimmorySyncChecker:pollCheckSubprocess(pid, fd, started_at, previous_i
             if not err or err == "" then err = _("The check did not complete.") end
         end
 
-        self:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+        -- prunable_ids arrives via CACHE_FILE (takePendingPrunes inside
+        -- finishCheck); nothing to pass through directly.
+        self:finishCheck(ok, err, missing, nil, previous_ids, show_progress, on_done)
         return
     end
 
@@ -339,7 +382,7 @@ function GrimmorySyncChecker:pollCheckSubprocess(pid, fd, started_at, previous_i
         pcall(ffiutil.terminateSubProcess, pid)
         pcall(ffiutil.isSubProcessDone, pid, true) -- reap so it isn't left a zombie
         if fd then pcall(ffiutil.readAllFromFD, fd) end -- drain + close the pipe
-        self:finishCheck(false, _("The check timed out."), nil, previous_ids, show_progress, on_done)
+        self:finishCheck(false, _("The check timed out."), nil, nil, previous_ids, show_progress, on_done)
         return
     end
 
@@ -386,9 +429,9 @@ function GrimmorySyncChecker:performBackgroundCheck(on_done, opts)
     -- OK / ERR:<msg> back over the pipe.
     local ok_fork, pid, parent_read_fd = pcall(function()
         return ffiutil.runInSubProcess(function(_pid, child_write_fd)
-            local ok, err, missing = self:computeMissing()
+            local ok, err, missing, prunable_ids = self:computeMissing()
             if ok then
-                self:saveMissingCache(missing)
+                self:saveMissingCache(missing, prunable_ids)
                 ffiutil.writeToFD(child_write_fd, "OK", true)
             else
                 ffiutil.writeToFD(child_write_fd, "ERR:" .. (err or "unknown error"), true)
@@ -400,8 +443,8 @@ function GrimmorySyncChecker:performBackgroundCheck(on_done, opts)
         -- Platform can't fork (returns false) or fork errored: fall back to
         -- the synchronous path. This blocks the UI but stays functional.
         logger.info("[GrimmorySyncChecker] Subprocess unavailable; running check synchronously")
-        local ok, err, missing = self:computeMissing()
-        self:finishCheck(ok, err, missing, previous_ids, show_progress, on_done)
+        local ok, err, missing, prunable_ids = self:computeMissing()
+        self:finishCheck(ok, err, missing, prunable_ids, previous_ids, show_progress, on_done)
         return
     end
 
